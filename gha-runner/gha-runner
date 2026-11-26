@@ -1,0 +1,355 @@
+#!/usr/bin/env bash
+# gha-runner — GitHub Actions の self-hosted runner を「1ジョブごとに使い捨てるコンテナ＋専用の docker:dind」で動かす
+#
+# 1周（launch）の流れ:
+#   1. gh api で JIT の設定を1個もらう（ホスト側。gh のトークンはコンテナに入れない）
+#   2. 専用のネットワーク gha-<インスタンス> と、docker:dind のコンテナ gha-<インスタンス>-dind を作る
+#   3. runner のコンテナ gha-<インスタンス> を dind とネットワークの名前空間を共有させて起動し、1ジョブで終わるのを待つ
+#   4. 組ごと消す（cleanup）。systemd --user のテンプレートユニット gha-runner@<インスタンス> が次の周を起動する
+#
+# 設定（対象のリポジトリ・ラベル・資源）はインスタンスごとの設定ファイルに書く（秘密は書かない）:
+#   $GHA_RUNNER_CONFIG_DIR/<インスタンス>.env、無ければ末尾の -<数字> を外した名前の .env
+#   （例: coannotate-2404-1 → coannotate-2404-1.env → coannotate-2404.env）
+# 状態（runner の tar.gz・ビルドのログ・登録中の runner の ID）は $GHA_RUNNER_HOME に置く。
+set -euo pipefail
+
+export LC_ALL=C.UTF-8
+
+# ===== 設定（環境変数で上書きできる） =====
+CONFIG_DIR="${GHA_RUNNER_CONFIG_DIR:-$HOME/.config/gha-runner}"
+STATE_DIR="${GHA_RUNNER_HOME:-$HOME/.local/share/gha-runner}"
+TOOL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL_PATH="$TOOL_DIR/$(basename "${BASH_SOURCE[0]}")"
+IMAGE_REPO="${GHA_RUNNER_IMAGE_REPO:-gha-runner}"      # 作るイメージの名前（タグは Ubuntu の版）
+# dind のイメージ（build-image が Dockerfile.dind から作る。ベースの docker:dind はそこでダイジェストで固定する）
+DIND_IMAGE="${GHA_RUNNER_DIND_IMAGE:-$IMAGE_REPO-dind:latest}"
+DIAG_VOLUME="gha-runner-diag"                           # runner の _diag を残すボリューム（全インスタンスで共有）
+UNIT_DIR="$HOME/.config/systemd/user"
+
+usage() {
+    cat <<EOF
+使い方: $(basename "$0") <サブコマンド> [引数]
+
+GitHub Actions の self-hosted runner を、1ジョブごとに使い捨てるコンテナ（専用の docker:dind つき）で動かす。
+
+サブコマンド:
+  build-image [--ubuntu 24.04|22.04]...
+                      runner の最新版を取得し、リリースノートの SHA-256 と照合して、イメージ ${IMAGE_REPO}:<版> を作る。
+                      dind のイメージ ${IMAGE_REPO}-dind:latest（Dockerfile.dind）もあわせて作る。
+                      --ubuntu を省くと、設定ファイルに書かれた版をすべて作る（無ければ 24.04）
+  launch <インスタンス>
+                      1周だけ動かす（JIT の登録 → dind → runner → 1ジョブで終了）。systemd のユニットから呼ぶ
+  cleanup <インスタンス>
+                      そのインスタンスのコンテナ・ボリューム・ネットワークと、ジョブを受けずに残った登録を消す
+  install-units       systemd --user のユニット（gha-runner@.service と週1回のイメージの作り直し）を置き、daemon-reload する
+  status              インスタンスのコンテナ・ユニットと、設定ファイルのリポジトリに登録された runner を表示する
+  prune-registrations <owner/repo>
+                      このホストの名前で始まる、オフラインの runner の登録を消す
+  -h, --help          この説明を表示する
+
+設定ファイル（$CONFIG_DIR/<インスタンス>.env、または末尾の -<数字> を外した名前）:
+  REPO=owner/repo                 対象のリポジトリ（リポジトリ単位で登録する）
+  UBUNTU=24.04                    イメージの版（${IMAGE_REPO}:<版> を使う）
+  LABELS=myproj-ubuntu-24.04      足すラベル（カンマ区切り。self-hosted,linux,x64 は自動で付く）
+  RUNNER_CPUS=10  RUNNER_MEMORY=16g   runner のコンテナの上限
+  DIND_CPUS=2     DIND_MEMORY=4g      dind のコンテナの上限
+  RUNNER_GROUP_ID=1               runner のグループ（リポジトリ単位なら 1 = Default）
+
+環境変数:
+  GHA_RUNNER_CONFIG_DIR   設定ファイルの場所（既定: ~/.config/gha-runner）
+  GHA_RUNNER_HOME         状態の置き場所（既定: ~/.local/share/gha-runner）
+  GHA_RUNNER_DIND_IMAGE   dind のイメージ（既定: ${IMAGE_REPO}-dind:latest）
+
+例:
+  $(basename "$0") build-image --ubuntu 24.04
+  $(basename "$0") install-units
+  systemctl --user enable --now gha-runner@myproj-2404-1 gha-runner@myproj-2404-2
+  journalctl --user -u 'gha-runner@*' -f
+EOF
+}
+
+log() { printf '%s [gha-runner] %s\n' "$(date '+%F %T')" "$*" >&2; }
+die() { log "エラー: $*"; exit 1; }
+
+# インスタンス名の検査（コンテナ名などにそのまま使うので、英数字と - だけにする）
+check_instance() {
+    [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]] || die "インスタンス名が不正: '${1:-}'（英数字と - だけ）"
+}
+
+# 設定ファイルを読む。<インスタンス>.env を先に、無ければ末尾の -<数字> を外した名前を探す
+load_config() {
+    local inst="$1" f
+    f="$CONFIG_DIR/$inst.env"
+    [[ -f "$f" ]] || f="$CONFIG_DIR/${inst%-[0-9]*}.env"
+    [[ -f "$f" ]] || die "設定ファイルが無い: $CONFIG_DIR/$inst.env（または ${inst%-[0-9]*}.env）"
+    # 既定値
+    REPO="" UBUNTU="24.04" LABELS="" RUNNER_CPUS="10" RUNNER_MEMORY="16g" DIND_CPUS="2" DIND_MEMORY="4g" RUNNER_GROUP_ID="1"
+    # KEY=VALUE の行だけを読む（シェルとしては実行しない）
+    local key val
+    while IFS='=' read -r key val; do
+        [[ "$key" =~ ^[[:space:]]*(#|$) ]] && continue
+        key="${key//[[:space:]]/}"
+        val="${val%\"}"; val="${val#\"}"
+        case "$key" in
+            REPO|UBUNTU|LABELS|RUNNER_CPUS|RUNNER_MEMORY|DIND_CPUS|DIND_MEMORY|RUNNER_GROUP_ID) printf -v "$key" '%s' "$val" ;;
+            *) log "警告: 設定ファイルの未知の項目を無視する: $key（$f）" ;;
+        esac
+    done < "$f"
+    [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "REPO が不正: '$REPO'（$f）"
+    [[ "$UBUNTU" =~ ^[0-9]{2}\.[0-9]{2}$ ]] || die "UBUNTU が不正: '$UBUNTU'（$f）"
+    CONFIG_FILE="$f"
+}
+
+# インスタンスに属する名前（cleanup はこの名前だけを消す。ほかのコンテナには触れない）
+names() {
+    local inst="$1"
+    C_RUNNER="gha-$inst"
+    C_DIND="gha-$inst-dind"
+    V_WORK="gha-$inst-work"
+    NET="gha-$inst"
+    ID_FILE="$STATE_DIR/run/$inst.id"
+}
+
+# ===== build-image =====
+cmd_build_image() {
+    local versions=() v
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --ubuntu) versions+=("$2"); shift 2 ;;
+            -h|--help) usage; exit 0 ;;
+            *) die "build-image: 不明な引数: $1" ;;
+        esac
+    done
+    # 版の指定が無ければ、設定ファイルに書かれた版を集める
+    if [[ ${#versions[@]} -eq 0 ]]; then
+        local f
+        for f in "$CONFIG_DIR"/*.env; do
+            [[ -f "$f" ]] || continue
+            v="$(sed -n 's/^[[:space:]]*UBUNTU[[:space:]]*=[[:space:]]*"\{0,1\}\([0-9.]*\)"\{0,1\}.*/\1/p' "$f" | tail -1)"
+            versions+=("${v:-24.04}")
+        done
+        [[ ${#versions[@]} -gt 0 ]] || versions=(24.04)
+        mapfile -t versions < <(printf '%s\n' "${versions[@]}" | sort -u)
+    fi
+
+    mkdir -p "$STATE_DIR/build" "$STATE_DIR/logs"
+    # runner の最新版と、リリースノートに書かれた SHA-256
+    local tag ver tgz sha ctx
+    tag="$(gh api repos/actions/runner/releases/latest -q .tag_name)"
+    ver="${tag#v}"
+    tgz="actions-runner-linux-x64-$ver.tar.gz"
+    sha="$(gh api "repos/actions/runner/releases/tags/$tag" -q .body \
+        | sed -n 's/.*BEGIN SHA linux-x64 -->\([0-9a-f]\{64\}\)<!--.*/\1/p' | head -1)"
+    [[ -n "$sha" ]] || die "リリースノートから SHA-256 を読めなかった（$tag）"
+    if [[ ! -f "$STATE_DIR/build/$tgz" ]]; then
+        log "runner $ver を取得する"
+        curl -fsSLo "$STATE_DIR/build/$tgz.part" "https://github.com/actions/runner/releases/download/$tag/$tgz"
+        mv "$STATE_DIR/build/$tgz.part" "$STATE_DIR/build/$tgz"
+    fi
+    echo "$sha  $STATE_DIR/build/$tgz" | sha256sum -c - >&2 || { rm -f "$STATE_DIR/build/$tgz"; die "SHA-256 が一致しない（$tgz を消した）"; }
+
+    # ビルドの文脈: Dockerfile・entrypoint.sh・runner の tar.gz だけを一時ディレクトリに集める
+    ctx="$(mktemp -d "$STATE_DIR/build/ctx.XXXXXX")"
+    cp "$TOOL_DIR/Dockerfile" "$TOOL_DIR/entrypoint.sh" "$ctx/"
+    ln "$STATE_DIR/build/$tgz" "$ctx/$tgz" 2>/dev/null || cp "$STATE_DIR/build/$tgz" "$ctx/$tgz"
+
+    for v in "${versions[@]}"; do
+        local logf="$STATE_DIR/logs/build-$v-$(date +%Y%m%d-%H%M%S).log"
+        log "イメージ $IMAGE_REPO:$v を作る（runner $ver、ログ: $logf）"
+        docker build --pull \
+            --build-arg "UBUNTU=$v" --build-arg "RUNNER_TGZ=$tgz" --build-arg "IMAGE_OS=ubuntu${v%%.*}" \
+            --label "gha-runner.runner-version=$ver" \
+            -t "$IMAGE_REPO:$v" "$ctx" > "$logf" 2>&1 \
+            || { tail -30 "$logf" >&2; rm -rf "$ctx"; die "docker build に失敗した（$logf）"; }
+        log "完了: $IMAGE_REPO:$v"
+    done
+    rm -rf "$ctx"
+    # dind のイメージ（ベースはダイジェストで固定しているので --pull は付けない）
+    local dlog="$STATE_DIR/logs/build-dind-$(date +%Y%m%d-%H%M%S).log"
+    log "イメージ $IMAGE_REPO-dind:latest を作る（ログ: $dlog）"
+    docker build -t "$IMAGE_REPO-dind:latest" -f "$TOOL_DIR/Dockerfile.dind" "$TOOL_DIR" > "$dlog" 2>&1 \
+        || { tail -30 "$dlog" >&2; die "dind のイメージの docker build に失敗した（$dlog）"; }
+    log "完了: $IMAGE_REPO-dind:latest"
+    # 古い runner の tar.gz を消す（今の版だけ残す）
+    find "$STATE_DIR/build" -maxdepth 1 -name 'actions-runner-linux-x64-*.tar.gz' ! -name "$tgz" -delete
+    # 30日より古いビルドのログを消す
+    find "$STATE_DIR/logs" -maxdepth 1 -name 'build-*.log' -mtime +30 -delete
+}
+
+# ===== cleanup =====
+cmd_cleanup() {
+    local inst="${1:-}"
+    check_instance "$inst"
+    names "$inst"
+    # 名前を決め打ちで消す（docker system prune の類は使わない）
+    docker rm -f "$C_RUNNER" "$C_DIND" >/dev/null 2>&1 || true
+    docker volume rm "$V_WORK" >/dev/null 2>&1 || true
+    docker network rm "$NET" >/dev/null 2>&1 || true
+    # ジョブを受けずに終わった JIT の runner は登録が残るので消す（ジョブを終えたものは GitHub が消していて 404 になる）
+    if [[ -f "$ID_FILE" ]]; then
+        local repo id
+        read -r repo id < "$ID_FILE" || true
+        if [[ -n "${repo:-}" && -n "${id:-}" ]]; then
+            gh api -X DELETE "repos/$repo/actions/runners/$id" >/dev/null 2>&1 \
+                && log "登録を消した: $repo runner $id" || true
+        fi
+        rm -f "$ID_FILE"
+    fi
+}
+
+# ===== launch =====
+cmd_launch() {
+    local inst="${1:-}"
+    check_instance "$inst"
+    load_config "$inst"
+    names "$inst"
+    local image="$IMAGE_REPO:$UBUNTU"
+    docker image inspect "$image" >/dev/null 2>&1 || die "イメージ $image が無い（gha-runner build-image --ubuntu $UBUNTU）"
+    docker image inspect "$DIND_IMAGE" >/dev/null 2>&1 || die "イメージ $DIND_IMAGE が無い（gha-runner build-image）"
+
+    # 前の周の残りを消す
+    cmd_cleanup "$inst"
+    # 途中で失敗・中断（Ctrl-C・systemctl stop）しても、組と登録を消して終わる
+    LAUNCH_INST="$inst"
+    trap 'cmd_cleanup "$LAUNCH_INST"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    mkdir -p "$STATE_DIR/run"
+
+    # ラベル: self-hosted・linux・x64 と、設定ファイルの LABELS
+    local name label args=()
+    name="$(hostname -s)-$inst-$(date +%s)"
+    args=(-f "name=$name" -F "runner_group_id=$RUNNER_GROUP_ID" -f "work_folder=/home/runner/work"
+          -f 'labels[]=self-hosted' -f 'labels[]=linux' -f 'labels[]=x64')
+    IFS=',' read -ra extra <<< "$LABELS"
+    for label in "${extra[@]}"; do
+        label="${label//[[:space:]]/}"
+        [[ -n "$label" ]] && args+=(-f "labels[]=$label")
+    done
+
+    # JIT の設定を取る。応答は変数にだけ持ち、ファイルにも引数にも書かない
+    local resp id
+    resp="$(gh api -X POST "repos/$REPO/actions/runners/generate-jitconfig" "${args[@]}")" \
+        || die "JIT の設定を取れなかった（$REPO）"
+    id="$(jq -r .runner.id <<< "$resp")"
+    echo "$REPO $id" > "$ID_FILE"
+    log "登録した: $REPO runner $id（$name、ラベル: self-hosted,linux,x64${LABELS:+,$LABELS}）"
+
+    # 専用のネットワークと dind。dockerd は 127.0.0.1 だけで待ち受ける（ネットワークの名前空間を共有する runner からだけ届く）
+    docker network create "$NET" >/dev/null
+    docker run -d --name "$C_DIND" --privileged --network "$NET" \
+        --cpus "$DIND_CPUS" --memory "$DIND_MEMORY" \
+        --label gha-runner.instance="$inst" \
+        -v "$V_WORK:/home/runner/work" \
+        "$DIND_IMAGE" \
+        dockerd --host=unix:///var/run/docker.sock --host=tcp://127.0.0.1:2375 >/dev/null
+    # dind の準備を待つ（最大60秒）
+    local i
+    for i in $(seq 60); do
+        docker exec "$C_DIND" docker info >/dev/null 2>&1 && break
+        [[ $i -eq 60 ]] && { docker logs --tail 30 "$C_DIND" >&2 || true; die "dind が起動しない"; }
+        sleep 1
+    done
+    log "dind の準備ができた（$C_DIND）"
+
+    # runner。JIT の設定は環境変数で渡す（-e NAME だけ書くと、値は docker の CLI の環境から取られ、引数に出ない）
+    log "runner を起動する（$C_RUNNER、$image、${RUNNER_CPUS} CPU・$RUNNER_MEMORY）"
+    local rc=0
+    # --init: PID 1 を tini にする。run.sh（bash）が PID 1 だと SIGTERM を受け付けず、systemctl stop が終わらない
+    GHA_RUNNER_JITCONFIG="$(jq -r .encoded_jit_config <<< "$resp")" \
+    docker run --rm --init --name "$C_RUNNER" --network "container:$C_DIND" \
+        --cpus "$RUNNER_CPUS" --memory "$RUNNER_MEMORY" \
+        --label gha-runner.instance="$inst" \
+        -e GHA_RUNNER_JITCONFIG \
+        -e DOCKER_HOST=tcp://127.0.0.1:2375 \
+        -v "$V_WORK:/home/runner/work" \
+        -v "$DIAG_VOLUME:/home/runner/actions-runner/_diag" \
+        "$image" || rc=$?
+    log "runner が終了した（終了コード $rc）"
+    # 調べるときのために、dind のログの末尾をインスタンスごとに残す（毎周上書き）
+    mkdir -p "$STATE_DIR/logs"
+    docker logs --tail 300 "$C_DIND" > "$STATE_DIR/logs/dind-$inst.log" 2>&1 || true
+    cmd_cleanup "$inst"
+    # _diag の14日より古いログを消す（ボリュームの中なので、使い捨てのコンテナで消す）
+    docker run --rm -v "$DIAG_VOLUME:/d" --entrypoint find "$image" /d -type f -mtime +14 -delete >/dev/null 2>&1 || true
+    return "$rc"
+}
+
+# ===== install-units =====
+cmd_install_units() {
+    mkdir -p "$UNIT_DIR"
+    local u
+    # テンプレートの @GHA_RUNNER@ を、このスクリプトの絶対パスに置き換えて置く
+    for u in gha-runner@.service gha-runner-image.service gha-runner-image.timer; do
+        sed "s|@GHA_RUNNER@|$TOOL_PATH|g" "$TOOL_DIR/systemd/$u" > "$UNIT_DIR/$u"
+        log "置いた: $UNIT_DIR/$u"
+    done
+    systemctl --user daemon-reload
+    log "有効化の例: systemctl --user enable --now gha-runner@<インスタンス> gha-runner-image.timer"
+}
+
+# ===== status =====
+cmd_status() {
+    echo "== コンテナ（gha-runner.instance のラベル付き）"
+    docker ps -a --filter label=gha-runner.instance \
+        --format 'table {{.Names}}\t{{.Status}}\t{{.Label "gha-runner.instance"}}'
+    echo
+    echo "== ユニット"
+    systemctl --user list-units --all --no-pager 'gha-runner*' || true
+    echo
+    echo "== イメージ"
+    local img
+    for img in $(docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -E "^$IMAGE_REPO(-dind)?:" | sort); do
+        printf '%s\t作成 %s\trunner %s\n' "$img" \
+            "$(docker image inspect -f '{{.Created}}' "$img" | cut -c1-19)" \
+            "$(docker image inspect -f '{{index .Config.Labels "gha-runner.runner-version"}}' "$img" 2>/dev/null)"
+    done
+    # 設定ファイルのリポジトリごとに、登録された runner
+    local f repos=() r
+    for f in "$CONFIG_DIR"/*.env; do
+        [[ -f "$f" ]] || continue
+        r="$(sed -n 's/^[[:space:]]*REPO[[:space:]]*=[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' "$f" | tail -1)"
+        [[ -n "$r" ]] && repos+=("$r")
+    done
+    if [[ ${#repos[@]} -gt 0 ]]; then
+        mapfile -t repos < <(printf '%s\n' "${repos[@]}" | sort -u)
+        for r in "${repos[@]}"; do
+            echo
+            echo "== 登録された runner（$r）"
+            gh api "repos/$r/actions/runners" \
+                -q '.runners[] | "\(.id)\t\(.name)\t\(.status)\tbusy=\(.busy)\t\([.labels[].name] | join(","))"' || true
+        done
+    fi
+}
+
+# ===== prune-registrations =====
+cmd_prune_registrations() {
+    local repo="${1:-}" host id
+    [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "prune-registrations: owner/repo を指定する"
+    host="$(hostname -s)"
+    # このホストの名前で始まり、オフラインのものだけ
+    for id in $(gh api --paginate "repos/$repo/actions/runners" \
+                  -q ".runners[] | select(.status == \"offline\" and (.name | startswith(\"$host-\"))) | .id"); do
+        gh api -X DELETE "repos/$repo/actions/runners/$id" && log "消した: runner $id"
+    done
+}
+
+# ===== 振り分け =====
+main() {
+    local sub="${1:-}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        build-image) cmd_build_image "$@" ;;
+        launch) cmd_launch "$@" ;;
+        cleanup) cmd_cleanup "$@" ;;
+        install-units) cmd_install_units ;;
+        status) cmd_status ;;
+        prune-registrations) cmd_prune_registrations "$@" ;;
+        -h|--help|help|"") usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+# 1行で呼んで終える。launch はジョブの間ずっと動くので、その間にこのファイルを書き換えても
+# （git pull など）、bash が書き換わった後の続きを読んで実行しないようにする
+main "$@"; exit $?

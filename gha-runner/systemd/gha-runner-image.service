@@ -1,0 +1,8 @@
+# gha-runner のイメージを作り直す（runner の最新版と、ベースの Ubuntu の更新を取り込む）。
+# 動いている周には影響せず、次の周から新しいイメージになる。
+[Unit]
+Description=gha-runner のイメージの作り直し
+
+[Service]
+Type=oneshot
+ExecStart=@GHA_RUNNER@ build-image

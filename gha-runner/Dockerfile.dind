@@ -1,0 +1,6 @@
+# gha-runner の dind のイメージ: docker:dind に procps-ng を足しただけのもの。
+# docker top は dind の中の ps で動くが、docker:dind（Alpine）の ps は busybox で、
+# `docker top <コンテナ> -eo pid,uid` のような procps の書式を受け付けない（GitHub の環境では動く）。
+# ベースはダイジェストで固定する（更新するときは README の手順で書き換える。2026-11-26 に取得）
+FROM docker:29-dind@sha256:fbbc96e0af32cdc190aff92ba97a1281a115351a723afe21af78879cc55126b0
+RUN apk add --no-cache procps-ng

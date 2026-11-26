@@ -1,0 +1,21 @@
+# gha-runner のインスタンス（%i）。1周 = 1ジョブ。終わるたびに Restart=always で次の周を起動する。
+# gha-runner install-units が @GHA_RUNNER@ をスクリプトの絶対パスに置き換えて ~/.config/systemd/user に置く。
+[Unit]
+Description=GitHub Actions の使い捨て runner（%i）
+After=network-online.target
+# 起動に失敗し続けたとき、登録の API を叩き続けないように止める（10分に10回まで）
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=exec
+ExecStartPre=-@GHA_RUNNER@ cleanup %i
+ExecStart=@GHA_RUNNER@ launch %i
+ExecStopPost=-@GHA_RUNNER@ cleanup %i
+Restart=always
+RestartSec=10
+# 止めるとき: runner は SIGTERM で終わる（ジョブの途中なら、そのジョブは失敗になる）
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target

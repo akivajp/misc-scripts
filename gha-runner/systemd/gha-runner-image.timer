@@ -1,0 +1,11 @@
+# 週1回（日曜 04:00）gha-runner のイメージを作り直す。GitHub は古すぎる runner にジョブを渡さなくなるため。
+[Unit]
+Description=gha-runner のイメージを週1回作り直す
+
+[Timer]
+OnCalendar=Sun 04:00
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
