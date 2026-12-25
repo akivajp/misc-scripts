@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -21,6 +22,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -464,3 +466,52 @@ def test_preset_atuin_refuses_root(monkeypatch: pytest.MonkeyPatch) -> None:
     args = bn.build_parser().parse_args(["migrate", "--preset", "atuin"])
     with pytest.raises(bn.MigrationError):
         bn.specs_from_args(args)
+
+
+# =====================================================================
+# 記録と異常系（偽のコマンドも btrfs も使わない）
+# =====================================================================
+
+
+def test_cleanup_refuses_when_new_directory_is_missing(tmp_path: Path) -> None:
+    """移した先が無くなっていたら、唯一残っている <パス>.old を消さない。"""
+    old = tmp_path / "data.old"
+    old.mkdir()
+    (old / "db").write_text("only copy")
+    state = tmp_path / "state" / "state.json"
+    state.parent.mkdir()
+    rec = {"path": str(tmp_path / "data"), "old": str(old), "subvolume": False, "status": "done"}
+    state.write_text(json.dumps({"migrations": {rec["path"]: rec}}))
+    args = ["--log", str(tmp_path / "log"), "cleanup", "--no-sudo", "--yes", "--state", str(state)]
+    assert bn.main(args) == 1
+    assert (old / "db").read_text() == "only copy"
+    (tmp_path / "data").mkdir()
+    assert bn.main(args) == 0
+    assert not old.exists()
+
+
+def test_migrate_restores_after_unexpected_exception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """想定外の例外でも、元に戻して止めたサービスを再開する。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "db").write_text("x")
+    monkeypatch.setattr(bn, "make_plan", lambda spec, mounts, configs: bn.Plan(data, False, True, []))
+    started: list[list[str]] = []
+    monkeypatch.setattr(bn, "stop_units", lambda units, stopped: stopped.extend(units))
+    monkeypatch.setattr(bn, "start_units", lambda stopped: started.append(list(stopped)))
+    monkeypatch.setattr(bn, "processes_using", lambda paths: [])
+
+    def broken(plan: Any) -> None:
+        plan.path.mkdir()
+        bn.log("使用中: \udcff.db")  # UTF-8 でないファイル名は、書ける形にして記録する
+        raise ValueError("想定外")
+
+    monkeypatch.setattr(bn, "create_target", broken)
+    state = tmp_path / "state" / "state.json"
+    code = bn.main(["--log", str(tmp_path / "log"), "migrate", str(data), "--nocow", "--no-sudo", "--yes", "--stop", "x.service", "--state", str(state)])
+    assert code == 1
+    assert (data / "db").read_text() == "x"
+    assert not (tmp_path / "data.old").exists()
+    assert started == [["x.service"]]
+    assert json.loads(state.read_text())["migrations"] == {}
+    assert "\\udcff.db" in (tmp_path / "log").read_text()

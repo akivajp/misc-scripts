@@ -83,6 +83,11 @@ class MigrationError(Exception):
 # =====================================================================
 
 
+def printable(s: str) -> str:
+    """UTF-8 でないファイル名を含む文字列を、書き出せる形にする（そのままだと書き出しが例外になる）。"""
+    return s.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 class Log:
     """画面（rich）とログファイルの両方に、日時付きで書き出す。"""
 
@@ -105,6 +110,7 @@ class Log:
     def __call__(self, msg: str, style: str = "") -> None:
         """1行のメッセージ。msg は rich のマークアップとして解釈しない（パスに [ ] が含まれても崩れない）。"""
         ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        msg = printable(msg)
         line = Text.assemble((f"[{ts}] ", "dim"), (msg, style))
         self.console.print(line)
         if self.file_console:
@@ -118,6 +124,7 @@ class Log:
 
     def plain(self, msg: str) -> None:
         """日時なしの行（コマンドの出力の転記など）。"""
+        msg = printable(msg)
         self.console.print(msg, markup=False, highlight=False)
         if self.file_console:
             self.file_console.print(msg, markup=False, highlight=False)
@@ -1488,8 +1495,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
                 state.migrations[str(p.path)]["status"] = "done"
                 state.migrations[str(p.path)]["finished"] = dt.datetime.now().isoformat(timespec="seconds")
                 state.save()
-        except (MigrationError, OSError, KeyboardInterrupt) as e:
-            log(f"失敗: {e}", "bold red")
+        except (Exception, KeyboardInterrupt) as e:
+            # 想定外の例外でも、データを戻さずサービスを止めたまま終わることのないようにする
+            log(f"失敗: {e}" if isinstance(e, (MigrationError, OSError)) else f"失敗: {e!r}", "bold red")
             if done:
                 log("元に戻します", "bold red")
                 for p in reversed(done):
@@ -1577,6 +1585,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         for r in recs:
             if r.get("status") != "done":
                 raise MigrationError(f"{r['path']} の移行が完了していない（status={r.get('status')}）。rollback する")
+            if not os.path.isdir(r["path"]):
+                raise MigrationError(f"{r['path']} が無い。{r['old']} が唯一のデータかもしれないので消さない（戻すなら rollback）")
             if r.get("subvolume") and not is_subvolume_root(Path(r["path"])):
                 raise MigrationError(f"{r['path']} がサブボリュームになっていない")
             log(f"削除する: {r['old']}")
