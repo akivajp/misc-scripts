@@ -90,3 +90,39 @@ def test_zfs_purge_reports_list_failure(fake: Fake) -> None:
     assert destroyed(fake) == []
     assert fake.run("zfs-purge-snapshots.sh", "tank/empty", "--depth=1", "tank/data").returncode == 0
     assert destroyed(fake) == ["<tank/data@a>", "<tank/data@b>"]
+
+
+# ---- zfs-purge-bpool-snapshots.sh ----
+
+# -H・-s creation を付けたときだけ、本物と同じく見出しなし・作成順で出す
+ZFS_BPOOL = r"""
+B=bpool/BOOT
+old=($B/ubuntu_zzzzzz@autozsys_old001 $B/ubuntu_zzzzzz@autozsys_old002)
+new=($B/ubuntu_aaaaaa@autozsys_new001 $B/ubuntu_aaaaaa@before-upgrade $B/ubuntu_aaaaaa@autozsys_new002)
+[ -n "$FAKE_EMPTY" ] && old=() new=()
+[[ "$*" == *-H* ]] || echo "NAME                                        USED"
+if [[ "$*" == *"-s creation"* ]]; then printf '%s\n' "${old[@]}" "${new[@]}"; else printf '%s\n' "${new[@]}" "${old[@]}"; fi
+"""
+
+
+def test_bpool_purge_keeps_the_latest_by_creation(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> None:
+    """データセットが複数あっても作成日時の新しいものを残し、autozsys でないスナップショットの名前を渡さない。"""
+    fake.add("zfs", ZFS_BPOOL)
+    fake.add("zsysctl")
+    fake.add("sudo", 'exec "$@"')
+    monkeypatch.setenv("LEAVE_COUNT", "2")
+    assert fake.run("zfs-purge-bpool-snapshots.sh").returncode == 0
+    assert [c for c in fake.calls if c.startswith("zsysctl")] == [f"zsysctl <state> <remove> <--system> <{i}>" for i in ("old001", "old002")]
+
+
+@pytest.mark.parametrize("env", [{"FAKE_EMPTY": "1"}, {"LEAVE_COUNT": "all"}, {"LEAVE_COUNT": "-1"}])
+def test_bpool_purge_does_nothing_without_targets(fake: Fake, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> None:
+    """対象が無いときや LEAVE_COUNT が不正なときに、zsysctl state remove を呼ばない。"""
+    fake.add("zfs", ZFS_BPOOL)
+    fake.add("zsysctl")
+    fake.add("sudo", 'exec "$@"')
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    res = fake.run("zfs-purge-bpool-snapshots.sh")
+    assert (res.returncode == 0) == ("LEAVE_COUNT" not in env)
+    assert not [c for c in fake.calls if c.startswith("zsysctl")]
