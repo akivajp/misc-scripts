@@ -439,7 +439,16 @@ def cmd_restore(cfg: Config, args: argparse.Namespace) -> int:
         console.print(f"[red]すでにあります: {dest}（上書きするなら --force、別の場所なら --to）[/]")
         return 1
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(versions[args.version], dest)
+    if dest.is_dir():
+        dest = dest / Path(rel).name
+    # 途中で失敗しても（容量不足など）今あるファイルを壊さないよう、別名に写してから置き換える
+    tmp = dest.with_name(f".{dest.name}.cloud-sync-restore")
+    try:
+        shutil.copy2(versions[args.version], tmp)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     console.print(f"戻しました: {dest}")
     return 0
 
