@@ -157,3 +157,52 @@ def test_run_docker_keeps_spaces_in_volume_paths(fake: Fake) -> None:
     fake.add("docker")
     assert fake.run("run-docker.sh", "--gpus", "-v", "/a b:/c", "-p", "1:1", "box", "img").returncode == 0
     assert fake.calls[-1] == "docker <run> <--gpus> <all> <--name> <box> <--hostname> <box> <-v> </a b:/c> <-p> <1:1> <-it> <img>"
+
+
+# ---- win11vm ----
+
+# ボリュームをファイルで表した偽の virsh（仮想マシンは停止中）
+VIRSH = r"""
+V="$HOME/vols"; mkdir -p "$V"
+case "$1" in
+  domstate) echo "shut off" ;;
+  vol-info) [ -e "$V/$4" ] ;;
+  vol-delete) rm "$V/$4" ;;
+  vol-clone) [ ! -e "$HOME/disk-full" ] && [ ! -e "$V/$5" ] && cp "$V/$4" "$V/$5" ;;
+esac
+"""
+
+
+def test_win11vm_reset_can_be_retried(fake: Fake) -> None:
+    """reset の複製が失敗しても（容量不足など）、もう一度 reset すれば戻せる。"""
+    fake.add("virsh", VIRSH)
+    vols = fake.home / "vols"
+    vols.mkdir()
+    (vols / "win11-eval.qcow2").write_text("used")
+    (vols / "win11-eval-clean.qcow2").write_text("clean")
+    (fake.home / "disk-full").touch()
+    assert fake.run("win11vm/win11vm", "reset").returncode != 0
+    (fake.home / "disk-full").unlink()
+    res = fake.run("win11vm/win11vm", "reset")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (vols / "win11-eval.qcow2").read_text() == "clean"
+
+
+def test_win11vm_download_recovers_from_interrupted_msi(fake: Fake) -> None:
+    """MSI の取得が途中で切れたら、次の download で取り直す（途中のファイルを取得済みとみなさない）。"""
+    fake.add("curl", 'while [ "$1" != -o ]; do shift; done; echo partial > "$2"; exit 18')
+    for _ in range(2):
+        assert fake.run("win11vm/win11vm", "download").returncode != 0
+    assert len([c for c in fake.calls if c.startswith("curl")]) == 2
+
+
+def test_win11vm_use_is_exclusive(fake: Fake) -> None:
+    """同時に use しても、印を付けられるのは1つだけ。"""
+    fake.add("virsh", VIRSH)
+    script = str(REPO / "win11vm/win11vm")
+    for _ in range(5):
+        procs = [subprocess.Popen(["bash", script, "use", f"p{i}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i in range(8)]
+        assert [p.wait(timeout=30) for p in procs].count(0) == 1
+        holder = (fake.home / "vms/win11-eval/in-use").read_text().splitlines()[0]
+        assert fake.run("win11vm/win11vm", "use", holder).returncode == 0  # 同じ名前なら付け直せる
+        assert fake.run("win11vm/win11vm", "release").returncode == 0

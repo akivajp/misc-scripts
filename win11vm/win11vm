@@ -146,7 +146,9 @@ cmd_download() {
     start_log download
     mkdir -p "$(dirname "$ISO_FILE")" "$(dirname "$OPENSSH_FILE")"
     if [[ ! -f $OPENSSH_FILE ]]; then
-        curl -fL --retry 5 -o "$OPENSSH_FILE" "$OPENSSH_URL"
+        # 途中で切れたファイルを取得済みとみなさないよう、終わってから名前を変える
+        curl -fL --retry 5 -o "$OPENSSH_FILE.part" "$OPENSSH_URL"
+        mv "$OPENSSH_FILE.part" "$OPENSSH_FILE"
     fi
     verify_sha256 "$OPENSSH_FILE" "$OPENSSH_SHA256"
     # 取得済みで SHA-256 が合えば、取り直さない
@@ -347,13 +349,20 @@ cmd_status() {
 # 使用中の印を付ける。複数のプロジェクト（複数のエージェント）が同時に触らないための目印
 cmd_use() {
     [[ $# -eq 1 ]] || die "使い方: use <プロジェクト名>"
-    if [[ -f $LOCK_FILE ]]; then
-        local holder
-        holder=$(head -1 "$LOCK_FILE")
-        [[ $holder == "$1" ]] \
-            || die "ほかの作業が使用中です: $(tr '\n' ' ' < "$LOCK_FILE")。終わっていることを確かめてから release し、use し直してください"
+    mkdir -p "$STATE_DIR"
+    # 同時に use されても1つだけが取れるよう、中身を書いたファイルを、無いときだけ作られるハードリンクで置く
+    local tmp holder
+    tmp=$(mktemp "$STATE_DIR/.in-use.XXXXXX")
+    printf '%s\n%s\n' "$1" "$(date '+%F %T') から" > "$tmp"
+    if ! ln -T "$tmp" "$LOCK_FILE" 2>/dev/null; then
+        holder=$(head -1 "$LOCK_FILE" 2>/dev/null || true)
+        if [[ $holder != "$1" ]]; then
+            rm -f "$tmp"
+            die "ほかの作業が使用中です: $(tr '\n' ' ' < "$LOCK_FILE")。終わっていることを確かめてから release し、use し直してください"
+        fi
+        mv -f "$tmp" "$LOCK_FILE"
     fi
-    printf '%s\n%s\n' "$1" "$(date '+%F %T') から" > "$LOCK_FILE"
+    rm -f "$tmp"
     log "使用中にしました: $1"
 }
 
@@ -586,8 +595,12 @@ cmd_reset() {
         || die "初期状態のディスクがありません（save-clean で作る）"
     start_log reset
     log "ディスクを初期状態に戻しています"
-    virsh vol-delete --pool "$POOL" "$VM_NAME.qcow2" >/dev/null
-    virsh vol-clone --pool "$POOL" "$VM_NAME-clean.qcow2" "$VM_NAME.qcow2"
+    # 前回の reset が複製の途中で失敗していると、ディスクがもう無い
+    if virsh vol-info --pool "$POOL" "$VM_NAME.qcow2" >/dev/null 2>&1; then
+        virsh vol-delete --pool "$POOL" "$VM_NAME.qcow2" >/dev/null
+    fi
+    virsh vol-clone --pool "$POOL" "$VM_NAME-clean.qcow2" "$VM_NAME.qcow2" \
+        || die "複製に失敗しました。初期状態は残っているので、空き容量などを直してから reset をやり直してください"
     log "戻しました"
 }
 
