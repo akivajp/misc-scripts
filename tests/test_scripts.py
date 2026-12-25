@@ -147,3 +147,13 @@ def test_merge_histories_fails_when_input_cannot_be_read(fake: Fake) -> None:
     (fake.home / "h1").write_text(": 1:0;a\n")
     (fake.home / "dir").mkdir()
     assert fake.run("merge-zsh-histories.sh", "h1", "dir").returncode != 0
+
+
+# ---- run-docker.sh ----
+
+
+def test_run_docker_keeps_spaces_in_volume_paths(fake: Fake) -> None:
+    """空白を含むパスを -v に渡しても、別の引数に分かれない。"""
+    fake.add("docker")
+    assert fake.run("run-docker.sh", "--gpus", "-v", "/a b:/c", "-p", "1:1", "box", "img").returncode == 0
+    assert fake.calls[-1] == "docker <run> <--gpus> <all> <--name> <box> <--hostname> <box> <-v> </a b:/c> <-p> <1:1> <-it> <img>"

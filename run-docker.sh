@@ -17,7 +17,7 @@ do
                 echo "-v requires an argument" > /dev/stderr
                 exit 1
             fi
-            volumes+=(-v $2)
+            volumes+=(-v "$2")
             shift
             ;;
         -p)
@@ -25,11 +25,11 @@ do
                 echo "-p requires an argument" > /dev/stderr
                 exit 1
             fi
-            ports+=(-p $2)
+            ports+=(-p "$2")
             shift
             ;;
         *)
-            args+=($1)
+            args+=("$1")
             ;;
     esac
     shift
@@ -78,6 +78,6 @@ else
         exit 1
     fi
     echo "[exec] docker run ${gpus} --name ${container_name} --hostname ${container_name} ${volumes[@]} ${ports[@]} -it ${docker_image}"
-    docker run ${gpus} --name ${container_name} --hostname ${container_name} ${volumes[@]} ${ports[@]} -it ${docker_image}
+    docker run ${gpus} --name "${container_name}" --hostname "${container_name}" "${volumes[@]}" "${ports[@]}" -it "${docker_image}"
 fi
 
