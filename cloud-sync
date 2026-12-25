@@ -123,6 +123,12 @@ def load_config(path: Path | None = None) -> Config:
     d = raw.get("defaults", {})
     entries: dict[str, Entry] = {}
     for name, r in raw.get("remotes", {}).items():
+        for key in ("remote", "local"):
+            if not r.get(key):
+                sys.exit(f"設定の項目 {name} に {key} がありません: {p}")
+        # 書き間違いを双方向とみなすと、一方向のつもりのフォルダにクラウド側の変更が入る
+        if r.get("mode", "bisync") not in ("bisync", "sync"):
+            sys.exit(f"設定の項目 {name} の mode は \"bisync\" か \"sync\" です: {r['mode']!r}（{p}）")
         entries[name] = Entry(
             name=name,
             remote=r["remote"],
@@ -311,7 +317,16 @@ def _run_locked(cfg: Config, entry: Entry, *, dry_run: bool, resync: bool, max_d
     stamp = dt.datetime.now().strftime(STAMP_FORMAT)
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
     log_file = cfg.log_dir / f"{name}.log"
-    entry.local.mkdir(parents=True, exist_ok=True)
+    if entry.mode == "sync":
+        # 元のフォルダが無い・空のまま同期すると、クラウド側をすべて消してしまう（外付けディスクが外れているときなど）
+        if not entry.local.is_dir() or not any(entry.local.iterdir()):
+            msg = f"バックアップ元が無いか空なので、同期しません: {entry.local}"
+            if not dry_run:
+                write_state(name, state="error", pid=None, finished=now_iso(), exit_code=1, message=msg)
+            console.print(f"[red]{name}: {msg}[/]")
+            return 1
+    else:
+        entry.local.mkdir(parents=True, exist_ok=True)
     mdel = max_delete if max_delete is not None else (entry.max_delete if entry.max_delete is not None else cfg.max_delete)
     cmd = bisync_command(cfg, entry, stamp, dry_run=dry_run, resync=resync, max_delete=mdel, log_file=log_file)
     started = time.time()

@@ -81,3 +81,35 @@ def test_prune_only_removes_its_own_directories(root: Path) -> None:
     assert cs.prune(cfg, cfg.entries["a"], quiet=True) == 2
     assert sorted(p.name for p in base.iterdir()) == sorted(set(names) - {"2020-01-01T000000"})
     assert [c for c in calls(root) if c.startswith("purge")] == ["purge r:hist/a/2020-01-01T000000"]
+
+
+# ---- 設定の誤り ----
+
+
+@pytest.mark.parametrize("remotes", [
+    '[remotes.a]\nlocal = "/x"\n',  # remote が無い
+    '[remotes.a]\nremote = "r:"\nlocal = "/x"\nmode = "one-way"\n',  # 双方向として動いてしまっていた
+])
+def test_load_config_rejects_invalid_entries(root: Path, remotes: str) -> None:
+    """項目の不足や mode の書き間違いは、メッセージを出して終了する。"""
+    with pytest.raises(SystemExit) as e:
+        config(root, remotes)
+    assert "a" in str(e.value.code)
+
+
+# ---- 一方向バックアップ ----
+
+
+@pytest.mark.parametrize("local", ["missing", "empty"])
+def test_sync_mode_refuses_missing_or_empty_source(root: Path, local: str) -> None:
+    """外付けディスクが外れているときなどに、クラウド側を空にしない。"""
+    cfg = config(root, entry(root, extra='mode = "sync"\nremote_history = "r:hist"'))
+    if local == "empty":
+        (root / "local-a").mkdir()
+    assert cs.run_entry(cfg, "a", dry_run=False, resync=False, max_delete=None) != 0
+    assert not [c for c in calls(root) if c.startswith("sync")]
+    assert cs.read_state("a")["state"] == "error"
+    (root / "local-a").mkdir(exist_ok=True)
+    (root / "local-a" / "f").write_text("x")
+    assert cs.run_entry(cfg, "a", dry_run=False, resync=False, max_delete=None) == 0
+    assert [c for c in calls(root) if c.startswith("sync")]
