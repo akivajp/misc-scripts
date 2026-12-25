@@ -206,3 +206,22 @@ def test_win11vm_use_is_exclusive(fake: Fake) -> None:
         holder = (fake.home / "vms/win11-eval/in-use").read_text().splitlines()[0]
         assert fake.run("win11vm/win11vm", "use", holder).returncode == 0  # 同じ名前なら付け直せる
         assert fake.run("win11vm/win11vm", "release").returncode == 0
+
+
+# ---- gha-runner ----
+
+
+def test_gha_runner_reads_last_line_without_newline(fake: Fake) -> None:
+    """設定ファイルの最後の行に改行が無くても読み落とさない（ラベルが付かず、ジョブが来なくなっていた）。"""
+    conf = fake.home / ".config/gha-runner"
+    conf.mkdir(parents=True)
+    (conf / "proj.env").write_text("REPO=me/proj\nRUNNER_MEMORY=1g\nLABELS=proj-label")
+    fake.add("docker")
+    fake.add("gh", """[[ "$*" == *generate-jitconfig* ]] && echo '{"runner":{"id":7},"encoded_jit_config":"JIT-SECRET"}'""")
+    res = fake.run("gha-runner/gha-runner", "launch", "proj-1")
+    assert res.returncode == 0, res.stderr
+    assert any("<labels[]=proj-label>" in c for c in fake.calls)
+    assert "JIT-SECRET" not in "\n".join(fake.calls) + res.stdout + res.stderr
+    # 片付けで消すのは、このインスタンスの名前だけ
+    removed = {c for c in fake.calls if " <rm>" in c}
+    assert removed == {"docker <rm> <-f> <gha-proj-1> <gha-proj-1-dind>", "docker <volume> <rm> <gha-proj-1-work>", "docker <network> <rm> <gha-proj-1>"}

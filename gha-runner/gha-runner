@@ -86,7 +86,8 @@ load_config() {
     REPO="" UBUNTU="24.04" LABELS="" RUNNER_CPUS="10" RUNNER_MEMORY="16g" DIND_CPUS="2" DIND_MEMORY="4g" RUNNER_GROUP_ID="1"
     # KEY=VALUE の行だけを読む（シェルとしては実行しない）
     local key val
-    while IFS='=' read -r key val; do
+    # 最後の行に改行が無いと read は失敗を返すので、読めた分があれば処理する
+    while IFS='=' read -r key val || [[ -n "$key" ]]; do
         [[ "$key" =~ ^[[:space:]]*(#|$) ]] && continue
         key="${key//[[:space:]]/}"
         val="${val%\"}"; val="${val#\"}"
