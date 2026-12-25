@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import os
-import subprocess
 import sys
 import threading
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -113,3 +115,98 @@ def test_sync_mode_refuses_missing_or_empty_source(root: Path, local: str) -> No
     (root / "local-a" / "f").write_text("x")
     assert cs.run_entry(cfg, "a", dry_run=False, resync=False, max_delete=None) == 0
     assert [c for c in calls(root) if c.startswith("sync")]
+
+
+# ---- 排他 ----
+
+
+def test_mutually_exclusive_entries_do_not_deadlock(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """互いに exclusive_with で指した2つの項目が同時に始まっても、待ち合ったままにならず、同時にも動かない。"""
+    cfg = config(root, entry(root, "a", 'exclusive_with = ["b"]') + entry(root, "b", 'exclusive_with = ["a"]'))
+    set_rclone(root, f'mkdir "{root}/running" || echo overlap >> "{root}/overlap"; sleep 0.1; rmdir "{root}/running"')
+    original = cs.locked
+
+    @contextlib.contextmanager
+    def slow_locked(name: str, *, blocking: bool) -> Iterator[None]:
+        with original(name, blocking=blocking):
+            time.sleep(0.2)  # 1つ目のロックを取った後に、もう片方が割り込む時間を作る
+            yield
+
+    monkeypatch.setattr(cs, "locked", slow_locked)
+    codes: list[int] = []
+    # 直っていないと終わらないので、daemon にして join の時間切れで判定する
+    threads = [threading.Thread(target=lambda n=n: codes.append(cs.run_entry(cfg, n, dry_run=False, resync=False, max_delete=None)), daemon=True) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not any(t.is_alive() for t in threads)
+    # 相手が動いている間に始まったほうは「すでに動いている」で終わることもある
+    assert 0 in codes and set(codes) <= {0, cs.EXIT_BUSY}
+    assert not (root / "overlap").exists()
+
+
+def test_same_entry_is_busy_while_running(root: Path) -> None:
+    """同じ項目が動いている間の実行は、状態を書き換えずに「すでに動いている」で終わる。"""
+    cfg = config(root, entry(root, "a", 'exclusive_with = ["b"]') + entry(root, "b"))
+    set_rclone(root, f'touch "{root}/started"; while [ ! -e "{root}/go" ]; do sleep 0.05; done')
+    t = threading.Thread(target=cs.run_entry, args=(cfg, "a"), kwargs={"dry_run": False, "resync": False, "max_delete": None})
+    t.start()
+    while not (root / "started").exists():
+        pass
+    assert cs.run_entry(cfg, "a", dry_run=False, resync=False, max_delete=None) == cs.EXIT_BUSY
+    assert cs.run_entry(cfg, "b", dry_run=False, resync=False, max_delete=None) == cs.EXIT_BUSY
+    assert cs.read_state("a")["state"] == "running"
+    (root / "go").touch()
+    t.join(timeout=10)
+    assert cs.read_state("a")["state"] == "idle"
+
+
+# ---- 失敗の判定 ----
+
+
+def test_state_is_judged_from_this_run_only(root: Path) -> None:
+    """前回の「--resync が必要」のログが残っていても、今回の別の失敗を needs_resync にしない。"""
+    cfg = config(root, entry(root))
+    log = 'while [ "$1" != --log-file ]; do shift; done; echo "$MSG" >> "$2"; exit 1'
+    set_rclone(root, log)
+    for msg, state in (("ERROR : Must run --resync to recover.", "needs_resync"), ("ERROR : network unreachable", "error")):
+        os.environ["MSG"] = msg
+        try:
+            assert cs.run_entry(cfg, "a", dry_run=False, resync=False, max_delete=None) == 1
+        finally:
+            del os.environ["MSG"]
+        s = cs.read_state("a")
+        assert s["state"] == state
+        assert s["message"] == msg.split(" : ")[1]
+
+
+# ---- 復元 ----
+
+
+def test_restore_keeps_current_file_when_copy_fails(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--force で戻す途中に失敗しても（容量不足など）、今あるファイルを壊さない。"""
+    config(root, entry(root))
+    old = root / "history" / "a" / "2026-01-01T000000" / "f.txt"
+    old.parent.mkdir(parents=True)
+    old.write_text("old")
+    cur = root / "local-a" / "f.txt"
+    cur.parent.mkdir()
+    cur.write_text("current")
+    args = ["--config", str(root / "config.toml"), "restore", "a", "f.txt", "2026-01-01T000000"]
+    assert cs.main(args) == 1  # --force なしでは上書きしない
+
+    def broken(src: Any, dst: Any, **kwargs: Any) -> None:
+        Path(dst).write_text("ol")
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(cs.shutil, "copy2", broken)
+        with pytest.raises(OSError):
+            cs.main([*args, "--force"])
+    assert cur.read_text() == "current"
+    assert [p.name for p in cur.parent.iterdir()] == ["f.txt"]
+    assert cs.main([*args, "--force"]) == 0
+    assert cur.read_text() == "old"
+    assert cs.main([*args, "--to", str(root / "out.txt")]) == 0
+    assert (root / "out.txt").read_text() == "old"

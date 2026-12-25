@@ -298,13 +298,15 @@ def run_entry(cfg: Config, name: str, *, dry_run: bool, resync: bool, max_delete
         sys.exit(f"{name}: 一方向バックアップ（mode = \"sync\"）に --resync は要りません")
     others = [n for n in entry.exclusive_with if n in cfg.entries]
     try:
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(locked(name, blocking=False))
-            # 同じフォルダを含む項目とは、順番に動かす（相手が終わるまで待つ）
+        # 自分がすでに動いていれば、状態に触れずに終わる
+        with locked(name, blocking=False):
             if others:
                 write_state(name, state="waiting", pid=os.getpid())
-            for o in others:
-                stack.enter_context(locked(o, blocking=True))
+        with contextlib.ExitStack() as stack:
+            # 同じフォルダを含む項目とは、順番に動かす（相手が終わるまで待つ）。
+            # 互いに exclusive_with で指していても待ち合ったままにならないよう、ロックは必ず名前の順に取る
+            for o in sorted({name, *others}):
+                stack.enter_context(locked(o, blocking=o != name))
             return _run_locked(cfg, entry, dry_run=dry_run, resync=resync, max_delete=max_delete)
     except Busy:
         console.print(f"[yellow]{name}: すでに同期が動いています[/]")
