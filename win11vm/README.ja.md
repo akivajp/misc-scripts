@@ -35,9 +35,11 @@ Windows 11 評価版（Enterprise、90日）の検証用仮想マシンを libvi
 ./win11vm shot after-volume-up                     # 画面を PNG で保存する
 ./win11vm ps 'Get-Process app'                     # PowerShell を実行する
 ./win11vm pull C:/work/myproj/result.txt .         # ファイルを取り出す
-./win11vm stop && ./win11vm reset && ./win11vm release   # 初期状態に戻して、使用中の印を外す
+./win11vm stop && ./win11vm reset myproj && ./win11vm release   # 初期状態に戻して、使用中の印を外す
 ./win11vm license                                  # 評価版の残り日数
 ```
+
+`reset` と `destroy --yes` は、使用中の印があると止まる（ほかの作業の途中のディスクを消さないため）。自分の印のときは、`use` に付けたプロジェクト名を `reset myproj` のように付ける。ほかの作業の印が残っているだけだと確かめたときは、`--force` を付ければ進む。印が無ければ、どちらも付けなくてよい。
 
 サブコマンドの一覧は `./win11vm --help`。`ssh` の既定のシェルは cmd.exe なので、PowerShell は `ps` を使う。
 

@@ -188,6 +188,40 @@ def test_win11vm_reset_can_be_retried(fake: Fake) -> None:
     assert (vols / "win11-eval.qcow2").read_text() == "clean"
 
 
+def test_win11vm_reset_and_destroy_respect_the_in_use_mark(fake: Fake) -> None:
+    """使用中の印があれば、同じプロジェクト名か --force を付けたときだけ、ディスクを消す操作に進む。"""
+    fake.add("virsh", VIRSH)
+    vols = fake.home / "vols"
+    vols.mkdir()
+    disk = vols / "win11-eval.qcow2"
+    (vols / "win11-eval-clean.qcow2").write_text("clean")
+
+    def reset(*args: str) -> bool:
+        """reset が進んだか（断られたら、ディスクがそのまま残ることも確かめる）。"""
+        disk.write_text("used")
+        ok = fake.run("win11vm/win11vm", "reset", *args).returncode == 0
+        assert disk.read_text() == ("clean" if ok else "used")
+        return ok
+
+    assert reset() and reset("mine")  # 印が無ければ今までどおり
+    assert fake.run("win11vm/win11vm", "use", "mine").returncode == 0
+    assert "reset mine" in fake.run("win11vm/win11vm", "reset").stderr
+    assert not reset() and not reset("other") and not reset("--frce")
+    assert reset("mine") and reset("--force") and reset("other", "--force")
+
+    def destroy(*args: str) -> bool:
+        """destroy が仮想マシンを消すところまで進んだか。"""
+        fake.calls_file.unlink(missing_ok=True)
+        ok = fake.run("win11vm/win11vm", "destroy", *args).returncode == 0
+        assert ok == any("<undefine>" in c for c in fake.calls)
+        return ok
+
+    assert not destroy() and not destroy("mine") and not destroy("--force") and not destroy("--yes")
+    assert destroy("--yes", "mine") and destroy("--yes", "--force")
+    assert fake.run("win11vm/win11vm", "release").returncode == 0
+    assert destroy("--yes")
+
+
 def test_win11vm_download_recovers_from_interrupted_msi(fake: Fake) -> None:
     """MSI の取得が途中で切れたら、次の download で取り直す（途中のファイルを取得済みとみなさない）。"""
     fake.add("curl", 'while [ "$1" != -o ]; do shift; done; echo partial > "$2"; exit 18')
