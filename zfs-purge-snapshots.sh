@@ -1,11 +1,17 @@
 #!/bin/bash
 
+# 指定した ZFS のデータセットのスナップショットをすべて削除する
+
 PATH=$PATH:/sbin:/usr/sbin
+
+usage() {
+    echo "Usage: ${0##*/} [-d|--depth depth] zfs [zfs ...]"
+    echo "Destroys ALL snapshots of the given datasets (depth 1: only the datasets themselves)."
+}
 
 args=()
 
 depth=1
-error=""
 while (( $# > 0 ))
 do
     case $1 in
@@ -18,33 +24,52 @@ do
             shift
             ;;
         --depth=*)
-            depth=$(echo $1 | sed -e 's/^--depth=//')
+            depth=${1#--depth=}
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        -*)
+            # 知らないオプション (-n など) を無視すると、確認のつもりで削除してしまう
+            echo "unknown option: $1" 1>&2
+            usage 1>&2
+            exit 1
             ;;
         *)
-            args+=($1)
+            args+=("$1")
     esac
     shift
 done
 
 if [ ${#args[@]} -lt 1 ]; then
-    echo "Usage: ${0##*/} [-d|--depth depth] zfs [zfs ...]" 1>&2
+    usage 1>&2
+    exit 1
+fi
+if [[ ! ${depth} =~ ^[0-9]+$ ]]; then
+    echo "depth must be a number: ${depth}" 1>&2
     exit 1
 fi
 
 echo "depth: ${depth}"
-echo "args: ${args[@]}"
-
-ZFS_list_snap="zfs list -H -o name -d ${depth} -t snapshot"
+echo "args: ${args[*]}"
 
 for fs in "${args[@]}"; do
-    echo "[exec] ${ZFS_list_snap} ${fs}"
-    snapshots=($(${ZFS_list_snap} "${fs}"))
-    if [ ${#snapshots} -lt 1 ]; then
+    echo "[exec] zfs list -H -o name -d ${depth} -t snapshot ${fs}"
+    list=$(zfs list -H -o name -d "${depth}" -t snapshot "${fs}") || exit
+    if [ -z "${list}" ]; then
         echo "no snapshots are found"
-    else
-        for snapshot in "${snapshots[@]}"; do
-            echo "[exec] zfs destroy ${snapshot} || exit"
-            zfs destroy ${snapshot} || exit
-        done
+        continue
     fi
+    # ZFS の名前は空白を含みうるので、行ごとに読む
+    # (空白で分割すると「tank/my data@snap」が、データセット tank/my の削除になる)
+    mapfile -t snapshots <<< "${list}"
+    for snapshot in "${snapshots[@]}"; do
+        if [[ ${snapshot} != *@* ]]; then
+            echo "not a snapshot: ${snapshot}" 1>&2
+            exit 1
+        fi
+        echo "[exec] zfs destroy ${snapshot} || exit"
+        zfs destroy "${snapshot}" || exit
+    done
 done
