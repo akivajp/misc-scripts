@@ -40,6 +40,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -58,6 +59,7 @@ console = Console()
 
 # 実行日時のフォルダ名（辞書順 = 時系列。秒まで含めて衝突を避ける）
 STAMP_FORMAT = "%Y-%m-%dT%H%M%S"
+STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}")
 # 退避先のうち、同期の対象に入ってしまわないよう常に除外するパス（OneDrive のようにルートがドライブ全体のとき用）
 REMOTE_HISTORY_EXCLUDE = "- /.cloud-sync-history/**"
 EXIT_BUSY = 75  # EX_TEMPFAIL: 別の同期が動いている
@@ -418,21 +420,25 @@ def cmd_restore(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def prune(cfg: Config, entry: Entry, *, quiet: bool = False) -> int:
-    """保持日数を過ぎた退避先（ローカルとクラウド）を削除する。消した実行の数を返す。"""
+    """保持日数を過ぎた退避先（ローカルとクラウド）を削除する。消した実行の数を返す。
+
+    実行日時の形の名前だけを対象にする（退避先に利用者の別のフォルダがあっても消さない）。
+    """
     cutoff = (dt.datetime.now() - dt.timedelta(days=cfg.history_keep_days)).strftime(STAMP_FORMAT)
     removed = 0
     base = cfg.history_dir / entry.name
     if base.is_dir():
         for d in sorted(base.iterdir()):
-            if d.is_dir() and d.name < cutoff:
+            if d.is_dir() and STAMP_RE.fullmatch(d.name) and d.name < cutoff:
                 shutil.rmtree(d, ignore_errors=True)
                 removed += 1
     if entry.remote_history:
         rbase = f"{entry.remote_history.rstrip('/')}/{entry.name}"
         res = subprocess.run([str(cfg.rclone), "lsf", "--dirs-only", rbase], capture_output=True, text=True, check=False)
         for line in res.stdout.splitlines():
-            if line.rstrip("/") < cutoff:
-                subprocess.run([str(cfg.rclone), "purge", f"{rbase}/{line.rstrip('/')}"], capture_output=True, check=False)
+            stamp = line.rstrip("/")
+            if STAMP_RE.fullmatch(stamp) and stamp < cutoff:
+                subprocess.run([str(cfg.rclone), "purge", f"{rbase}/{stamp}"], capture_output=True, check=False)
                 removed += 1
     if not quiet:
         console.print(f"{entry.name}: {removed} 件の古い退避先を削除しました（{cfg.history_keep_days} 日より前）")
