@@ -159,6 +159,22 @@ def test_run_docker_keeps_spaces_in_volume_paths(fake: Fake) -> None:
     assert fake.calls[-1] == "docker <run> <--gpus> <all> <--name> <box> <--hostname> <box> <-v> </a b:/c> <-p> <1:1> <-it> <img>"
 
 
+@pytest.mark.parametrize("state, commands", [
+    ("running", ["attach"]),
+    ("exited", ["start", "attach"]),
+    ("created", ["start", "attach"]),
+    ("paused", ["unpause", "attach"]),
+    ("restarting", None),
+])
+def test_run_docker_brings_up_an_existing_container(fake: Fake, state: str, commands: list[str] | None) -> None:
+    """既にあるコンテナは、状態に応じて起動・再開してからつなぐ。扱えない状態なら、何もせず成功で終わらない。"""
+    # 状態の絞り込みが無いか、一致するときだけ ID を出す
+    fake.add("docker", f'[ "$1" = ps ] && {{ [[ "$*" != *status=* ]] || [[ "$*" == *status={state}* ]]; }} && echo 0123abcd; exit 0')
+    res = fake.run("run-docker.sh", "box")
+    assert (res.returncode == 0) == (commands is not None)
+    assert [c for c in fake.calls if "<ps>" not in c] == [f"docker <{c}> <box>" for c in commands or []]
+
+
 # ---- win11vm ----
 
 # ボリュームをファイルで表した偽の virsh（仮想マシンは停止中）
