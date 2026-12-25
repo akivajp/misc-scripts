@@ -126,3 +126,24 @@ def test_bpool_purge_does_nothing_without_targets(fake: Fake, monkeypatch: pytes
     res = fake.run("zfs-purge-bpool-snapshots.sh")
     assert (res.returncode == 0) == ("LEAVE_COUNT" not in env)
     assert not [c for c in fake.calls if c.startswith("zsysctl")]
+
+
+# ---- merge-zsh-histories.sh ----
+
+
+def test_merge_histories_keeps_every_entry(fake: Fake) -> None:
+    """末尾に改行の無いファイルや複数行のコマンドがあっても、履歴をつなげたり壊したりしない。"""
+    # 呼ぶたびに違う秒を返す date（途中で秒が変わった場合の再現）
+    fake.add("date", f'n=$(cat {fake.home}/n 2>/dev/null || echo 0); echo $((n + 1)) | tee {fake.home}/n')
+    (fake.home / "h 1").write_bytes(b": 1:0;a\n: 3:0;c \x83\xa3")
+    (fake.home / "h2").write_bytes(b": 2:0;b\n: 4:0;multi\\\nline2\n: 1:0;a\n")
+    res = subprocess.run(["bash", str(REPO / "merge-zsh-histories.sh"), "h 1", "h2"], capture_output=True, timeout=30, cwd=fake.home)
+    assert res.returncode == 0
+    assert res.stdout == b": 1:0;a\n: 2:0;b\n: 3:0;c \x83\xa3\n: 4:0;multi\\\nline2\n"
+
+
+def test_merge_histories_fails_when_input_cannot_be_read(fake: Fake) -> None:
+    """読めない入力があるのに、欠けた結果を成功として返さない。"""
+    (fake.home / "h1").write_text(": 1:0;a\n")
+    (fake.home / "dir").mkdir()
+    assert fake.run("merge-zsh-histories.sh", "h1", "dir").returncode != 0
