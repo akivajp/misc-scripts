@@ -277,12 +277,20 @@ def sync_command(cfg: Config, entry: Entry, stamp: str, *, dry_run: bool, log_fi
     return cmd
 
 
-def log_tail(path: Path, n: int = 5) -> str:
-    """ログの ERROR / CRITICAL の最後の数行（状態の表示用）。"""
+def read_log_from(path: Path, offset: int, limit: int = 1 << 20) -> str:
+    """ログの offset 以降（長ければ最後の limit バイト）を読む。読めなければ空。"""
     try:
-        lines = [x for x in path.read_text(encoding="utf-8", errors="replace").splitlines() if "ERROR" in x or "CRITICAL" in x]
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(offset if offset <= size else 0, size - limit))
+            return f.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def log_tail(text: str, n: int = 5) -> str:
+    """ログの ERROR / CRITICAL の最後の数行（状態の表示用）。"""
+    lines = [x for x in text.splitlines() if "ERROR" in x or "CRITICAL" in x]
     return " / ".join(x.split(" : ", 1)[-1][:200] for x in lines[-n:])
 
 
@@ -337,13 +345,13 @@ def _run_locked(cfg: Config, entry: Entry, *, dry_run: bool, resync: bool, max_d
         write_state(name, state="running", pid=os.getpid(), started=now_iso(), stamp=stamp, mode="resync" if resync else "bisync", log=str(log_file))
     with open(log_file, "a", encoding="utf-8") as lf:
         lf.write(f"\n===== {now_iso()} cloud-sync {name} {'(dry-run) ' if dry_run else ''}{'(resync) ' if resync else ''}=====\n")
+        lf.flush()
+        log_offset = lf.tell()  # 失敗の判定には、この実行のログだけを使う
     console.print(f"[cyan]{name}:[/] 同期を開始します（ログ: {log_file}）")
     res = subprocess.run(cmd, check=False)  # 経過は log_file に出る
     duration = round(time.time() - started, 1)
-    tail = log_tail(log_file) if res.returncode else ""
-    text = ""
-    with contextlib.suppress(OSError):
-        text = log_file.read_text(encoding="utf-8", errors="replace")[-20000:]
+    text = read_log_from(log_file, log_offset) if res.returncode else ""
+    tail = log_tail(text)
     needs_resync = res.returncode != 0 and ("Must run --resync" in text or "--resync to recover" in text)
     # この実行で退避された版の数。空なら退避先のフォルダを残さない
     hist = cfg.history_dir / entry.name / stamp
