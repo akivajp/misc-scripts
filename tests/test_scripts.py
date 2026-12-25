@@ -225,3 +225,14 @@ def test_gha_runner_reads_last_line_without_newline(fake: Fake) -> None:
     # 片付けで消すのは、このインスタンスの名前だけ
     removed = {c for c in fake.calls if " <rm>" in c}
     assert removed == {"docker <rm> <-f> <gha-proj-1> <gha-proj-1-dind>", "docker <volume> <rm> <gha-proj-1-work>", "docker <network> <rm> <gha-proj-1>"}
+
+
+@pytest.mark.parametrize("command", ["launch", "cleanup"])
+def test_gha_runner_rejects_names_that_collide_with_dind(fake: Fake, command: str) -> None:
+    """proj-dind を片付けると、proj の dind のコンテナを消してしまうので、その名前を断る。"""
+    fake.add("docker")
+    res = fake.run("gha-runner/gha-runner", command, "proj-dind")
+    assert res.returncode != 0
+    assert "-dind" in res.stderr
+    assert fake.calls == []
+    assert fake.run("gha-runner/gha-runner", "cleanup", "proj-dind-1").returncode == 0
