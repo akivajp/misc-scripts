@@ -58,18 +58,22 @@ if [ "$(docker ps -q -a -f name=/${container_name}$)" ]; then
         # コンテナは稼働中
         echo "[exec] docker attach ${container_name}"
         docker attach ${container_name}
-    elif [ "$(docker ps -q -a -f name=/${container_name}$ -f status=exited)" ]; then
-        # コンテナは停止中
+    elif [ "$(docker ps -q -a -f name=/${container_name}$ -f status=paused)" ]; then
+        # コンテナは一時停止中
+        echo "[exec] docker unpause ${container_name}"
+        docker unpause ${container_name}
+        echo "[exec] docker attach ${container_name}"
+        docker attach ${container_name}
+    elif [ "$(docker ps -q -a -f name=/${container_name}$ -f status=exited -f status=created)" ]; then
+        # コンテナは停止中、または作成しただけで未起動
         echo "[exec] docker start ${container_name}"
         docker start ${container_name}
         echo "[exec] docker attach ${container_name}"
         docker attach ${container_name}
-    #else
-    #    # コンテナは何らかの理由で非稼働中
-    #    echo "[exec] docker restart ${container_name}"
-    #    docker restart ${container_name}
-    #    echo "[exec] docker attach ${container_name}"
-    #    docker attach ${container_name}
+    else
+        # 再起動の途中（restarting）や削除の途中など。何もしなかったことを成功として返さない
+        echo "container ${container_name} is in a state that this script does not handle (see STATUS above)" > /dev/stderr
+        exit 1
     fi
 else
     # コンテナの作成と起動
