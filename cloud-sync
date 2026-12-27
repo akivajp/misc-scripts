@@ -17,7 +17,7 @@
     [defaults]
     history_dir = "~/CloudSync-history"   # 上書き・削除された版の退避先（同期フォルダの外に置くこと）
     history_keep_days = 90                # 退避した版を残す日数
-    max_delete = 10                       # 1回の同期で許す削除の割合（%）。超えると止まる
+    max_delete = 10                       # 1回の同期で許す削除の割合（%）。超えると止まる（100 なら確かめない）
     rclone = "~/.local/bin/rclone"
 
     [remotes.onedrive]
@@ -30,6 +30,14 @@
     mode = "bisync"                       # "bisync": 双方向 / "sync": ローカルからクラウドへの一方向バックアップ
     extra_args = []                       # rclone に足す引数（例: ["--onedrive-delta"]）
     exclusive_with = []                   # 同時に動かしたくない他の項目（同じフォルダを含む場合など）
+
+削除の上限で止まったとき:
+
+- `cloud-sync run <名前> --dry-run` で、消えるファイルを確かめる（ログに出る）。
+- 意図した削除なら、`cloud-sync run <名前> --max-delete 100` でその回だけ進める。
+- `mode = "sync"` では、同期の前に rclone の --dry-run で消す数を数え、上限を超えていれば何も変えずに止まる。
+  ファイルの少ないフォルダで止まりやすくならないよう、10 件までの削除は割合によらず通す（max_delete = 0 なら1件でも止める）。
+  確かめずに同期する（以前の動作）には、その項目に max_delete = 100 と書く。
 """
 
 from __future__ import annotations
@@ -62,6 +70,8 @@ STAMP_FORMAT = "%Y-%m-%dT%H%M%S"
 STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}")
 # 退避先のうち、同期の対象に入ってしまわないよう常に除外するパス（OneDrive のようにルートがドライブ全体のとき用）
 REMOTE_HISTORY_EXCLUDE = "- /.cloud-sync-history/**"
+# mode = "sync" で、割合によらず許す削除の件数（ファイルの少ないフォルダでは、数件の整理でも割合が大きくなるため）
+SYNC_DELETE_FLOOR = 10
 EXIT_BUSY = 75  # EX_TEMPFAIL: 別の同期が動いている
 
 
@@ -277,6 +287,45 @@ def sync_command(cfg: Config, entry: Entry, stamp: str, *, dry_run: bool, log_fi
     return cmd
 
 
+def count_sync_deletes(cmd: list[str], log_file: Path) -> tuple[int, int] | None:
+    """rclone sync のコマンドを --dry-run で動かし、クラウド側の（消すファイル数, 今のファイル数）を返す。
+
+    本番と同じ引数で動かすので、フィルタや extra_args も同じように効く。数を読めなければ None。
+    rclone の --max-delete は上限まで消してから止まり、定期実行のたびに少しずつ消えるので、先に数える。
+    """
+    # 数は最後の集計（JSON）から読む。--log-file があると標準エラーに出ないので外す
+    i = cmd.index("--log-file")
+    dry = [*cmd[:i], *cmd[i + 2:], "--dry-run", "--retries", "1", "--use-json-log"]
+    stats: dict[str, Any] | None = None
+    errors: list[str] = []
+    # 差分が多いと出力も長いので、1行ずつ読む
+    with subprocess.Popen(dry, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as proc:
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                stats = rec.get("stats") or stats
+                if rec.get("level") in ("error", "critical"):
+                    errors.append(str(rec.get("msg", "")).strip())
+        except BaseException:
+            proc.kill()  # 中断されたとき、rclone の終わりを待ち続けない
+            raise
+    if errors:
+        # 失敗の理由を、同期のログと同じ形で残す（状態の表示にも使う）
+        with open(log_file, "a", encoding="utf-8") as lf:
+            lf.writelines(f"{dt.datetime.now():%Y/%m/%d %H:%M:%S} ERROR : {e}\n" for e in errors[-5:])
+    if stats is None or "deletes" not in stats or stats.get("fatalError"):
+        return None
+    deletes = int(stats["deletes"])
+    # checks は、両側にあるファイル・消すファイル・退避のための移動（renames）の合計
+    return deletes, max(int(stats.get("checks", 0)) - int(stats.get("renames", 0)), deletes)
+
+
 def read_log_from(path: Path, offset: int, limit: int = 1 << 20) -> str:
     """ログの offset 以降（長ければ最後の limit バイト）を読む。読めなければ空。"""
     try:
@@ -339,6 +388,8 @@ def _run_locked(cfg: Config, entry: Entry, *, dry_run: bool, resync: bool, max_d
         entry.local.mkdir(parents=True, exist_ok=True)
     mdel = max_delete if max_delete is not None else (entry.max_delete if entry.max_delete is not None else cfg.max_delete)
     cmd = bisync_command(cfg, entry, stamp, dry_run=dry_run, resync=resync, max_delete=mdel, log_file=log_file)
+    # rclone sync には割合の指定が無いので、消す数を先に数える
+    check_deletes = entry.mode == "sync" and mdel < 100
     started = time.time()
     # dry-run は状態に「実行中」を出さない（画面に出る同期と区別する）
     if not dry_run:
@@ -348,6 +399,29 @@ def _run_locked(cfg: Config, entry: Entry, *, dry_run: bool, resync: bool, max_d
         lf.flush()
         log_offset = lf.tell()  # 失敗の判定には、この実行のログだけを使う
     console.print(f"[cyan]{name}:[/] 同期を開始します（ログ: {log_file}）")
+    if check_deletes:
+        counted = count_sync_deletes(cmd, log_file)
+        deletes, total = counted or (0, 0)
+        limit = max(SYNC_DELETE_FLOOR if mdel > 0 else 0, total * mdel // 100)
+        if counted is None:
+            msg = log_tail(read_log_from(log_file, log_offset)) or "rclone の出力から、消す数を読めませんでした"
+        elif deletes > limit:
+            msg = (f"クラウド側の {total} 件のうち {deletes} 件を消すことになるので、同期しません（上限 {limit} 件）。"
+                   f"`cloud-sync run {name} --dry-run` で内容を確かめ、意図した削除なら `cloud-sync run {name} --max-delete 100` で進めてください")
+        else:
+            msg = ""
+        if msg:
+            with open(log_file, "a", encoding="utf-8") as lf:
+                lf.write(f"{msg}\n")
+            console.print(f"[red]{name}: {msg}[/]")
+            # dry-run は、何が消えるかを確かめるためのものなので続ける
+            if not dry_run:
+                write_state(name, state="error", pid=None, finished=now_iso(), duration=round(time.time() - started, 1),
+                            exit_code=1, saved_versions=0, message=msg)
+                return 1
+        elif not any(a.startswith("--max-delete") for a in entry.extra_args):
+            # 数えた後に元のフォルダの中身が消えた場合（外付けディスクが外れたなど）の備え
+            cmd += ["--max-delete", str(limit)]
     res = subprocess.run(cmd, check=False)  # 経過は log_file に出る
     duration = round(time.time() - started, 1)
     text = read_log_from(log_file, log_offset) if res.returncode else ""

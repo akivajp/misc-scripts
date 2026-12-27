@@ -9,6 +9,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import os
+import shutil
 import sys
 import threading
 import time
@@ -34,6 +35,8 @@ def load_module() -> ModuleType:
 
 
 cs = load_module()
+# 本物の rclone を探すための、フィクスチャが変える前の値
+REAL_PATH, REAL_HOME = os.environ.get("PATH", ""), os.path.expanduser("~")
 
 
 @pytest.fixture
@@ -43,6 +46,10 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.setenv(k, str(tmp_path / v))
     set_rclone(tmp_path, "")
     return tmp_path
+
+
+# 偽の rclone が --dry-run のときに返す集計（消すファイルなし）
+NO_DELETES = '''[[ "$*" == *--use-json-log* ]] && echo '{"level":"notice","msg":"","stats":{"checks":1,"deletes":0,"renames":0}}' >&2'''
 
 
 def set_rclone(root: Path, body: str) -> None:
@@ -113,8 +120,110 @@ def test_sync_mode_refuses_missing_or_empty_source(root: Path, local: str) -> No
     assert cs.read_state("a")["state"] == "error"
     (root / "local-a").mkdir(exist_ok=True)
     (root / "local-a" / "f").write_text("x")
+    set_rclone(root, NO_DELETES + "; exit 0")
     assert cs.run_entry(cfg, "a", dry_run=False, resync=False, max_delete=None) == 0
     assert [c for c in calls(root) if c.startswith("sync")]
+
+
+@pytest.fixture
+def backup(root: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """本物の rclone で、一時ディレクトリの中の local-a を cloud へバックアップする設定（ネットワークは使わない）。"""
+    real = shutil.which("rclone", path=f"{REAL_PATH}:{REAL_HOME}/.local/bin")
+    if real is None:
+        pytest.skip("rclone がありません")
+    monkeypatch.setenv("RCLONE_CONFIG", str(root / "rclone.conf"))
+    set_rclone(root, f'exec "{real}" "$@"')
+    (root / "local-a").mkdir()
+
+    def make(extra: str = "") -> Any:
+        return config(root, f'[remotes.a]\nremote = "{root}/cloud"\nlocal = "{root}/local-a"\nmode = "sync"\nremote_history = "{root}/hist"\n{extra}\n')
+
+    return make
+
+
+def files(d: Path, names: range | None = None) -> list[str]:
+    """d のファイル名。names を渡すと、その番号のファイルだけがある状態にする。"""
+    if names is not None:
+        for f in d.iterdir():
+            f.unlink()
+        for i in names:
+            (d / f"f{i}").write_text("x")
+            os.utime(d / f"f{i}", (1e9, 1e9))
+    return sorted(p.name for p in d.iterdir())
+
+
+def run(cfg: Any, **kwargs: Any) -> int:
+    """項目 a を同期する。"""
+    return cs.run_entry(cfg, "a", **{"dry_run": False, "resync": False, "max_delete": None, **kwargs})
+
+
+def test_sync_mode_stops_before_deleting_too_many(root: Path, backup: Any) -> None:
+    """mode = "sync" でも max_delete の割合を超える削除は、1件も消さずに止まる。--max-delete で進められる。"""
+    cfg = backup("max_delete = 20")
+    local, cloud = root / "local-a", root / "cloud"
+    files(local, range(100))
+    assert run(cfg) == 0  # 初回（クラウド側がまだ無い）は止まらない
+    assert len(files(cloud)) == 100
+    files(local, range(20, 100))
+    (local / "f99").write_text("changed")  # 上書き（退避のための移動）は削除に数えない
+    assert run(cfg) == 0  # ちょうど 20%
+    files(local, range(40, 100))
+    (local / "new").write_text("x")
+    before = files(cloud)
+    for _ in range(3):  # 定期実行で繰り返しても、少しずつ消えない
+        assert run(cfg) == 1
+    assert files(cloud) == before
+    s = cs.read_state("a")
+    assert s["state"] == "error"
+    assert "80 件のうち 20 件" in s["message"] and "--max-delete 100" in s["message"]
+    assert run(cfg, dry_run=True) == 0  # 内容の確認はできる
+    assert files(cloud) == before
+    assert run(cfg, max_delete=100) == 0
+    assert files(cloud) == files(local)
+    assert cs.read_state("a")["state"] == "idle"
+
+
+def test_sync_mode_allows_a_few_deletes_in_small_folders(root: Path, backup: Any) -> None:
+    """ファイルの少ないフォルダでは、割合を超えていても 10 件までの削除は通す。max_delete = 0 なら1件でも止める。"""
+    cfg = backup()
+    local, cloud = root / "local-a", root / "cloud"
+    files(local, range(12))
+    assert run(cfg) == 0
+    files(local, range(10, 12))
+    assert run(cfg, max_delete=0) == 1
+    assert len(files(cloud)) == 12
+    assert run(cfg) == 0
+    assert files(cloud) == files(local)
+
+
+def test_sync_mode_does_not_count_tracked_renames(root: Path, backup: Any) -> None:
+    """extra_args の --track-renames でクラウド側の改名になるものは、削除に数えない。"""
+    cfg = backup('extra_args = ["--track-renames"]')
+    local, cloud = root / "local-a", root / "cloud"
+    files(local, range(50))
+    for f in local.iterdir():
+        f.write_text(f.name)  # 内容のハッシュで照合するので、ファイルごとに変える
+    assert run(cfg) == 0
+    for f in list(local.iterdir()):
+        f.rename(local / f"renamed-{f.name}")
+    assert run(cfg) == 0
+    assert files(cloud) == files(local)
+
+
+def test_sync_mode_does_not_run_when_deletes_cannot_be_counted(root: Path) -> None:
+    """消す数を数えられなければ同期せず、rclone のエラーを状態に残す。max_delete = 100 なら数えずに同期する。"""
+    extra = 'mode = "sync"\nremote_history = "r:hist"\n'
+    (root / "local-a").mkdir()
+    (root / "local-a" / "f").write_text("x")
+    set_rclone(root, '''echo '{"level":"critical","msg":"no such remote"}' >&2; exit 1''')
+    assert run(config(root, entry(root, extra=extra))) == 1
+    assert [c for c in calls(root) if c.startswith("sync") and "--dry-run" not in c] == []
+    assert cs.read_state("a")["message"] == "no such remote"
+    (root / "calls").unlink()
+    set_rclone(root, "")
+    assert run(config(root, entry(root, extra=extra + "max_delete = 100"))) == 0
+    assert len([c for c in calls(root) if c.startswith("sync")]) == 1
+    assert "--max-delete" not in calls(root)[0]
 
 
 # ---- 排他 ----
