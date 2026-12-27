@@ -56,7 +56,8 @@ Windows 11 評価版の検証用仮想マシン「$VM_NAME」を作る・操作�
   download            評価版の ISO と SSH サーバーの MSI を取得し、SHA-256 を照合する（途中から再開できる）
   build-unattend      無人インストールの設定用 ISO を作る
   create              仮想マシンを作り、インストールを始める（CD から起動するためのキーも送る）
-  destroy --yes       仮想マシンと、そのディスク・TPM・NVRAM を消す
+  destroy --yes [プロジェクト名] [--force]
+                      仮想マシンと、そのディスク・TPM・NVRAM を消す（使用中の印の扱いは reset と同じ）
 
 操作:
   start | stop | kill 起動 / シャットダウン（最大 120 秒待つ） / 強制停止
@@ -77,7 +78,10 @@ Windows 11 評価版の検証用仮想マシン「$VM_NAME」を作る・操作�
 
 初期状態（複数のプロジェクトで使い回すため）:
   save-clean          今のディスクを初期状態として保存する（停止中のみ）
-  reset               ディスクを初期状態に戻す（停止中のみ）。プロジェクトの作業が済んだら戻す
+  reset [プロジェクト名] [--force]
+                      ディスクを初期状態に戻す（停止中のみ）。プロジェクトの作業が済んだら戻す。
+                      使用中の印があるときは、use と同じプロジェクト名を付けたときだけ進む
+                      （--force は、ほかの作業の印があっても進む）
   use <プロジェクト名>  使用中の印を付ける（ほかの作業が使用中なら止まる）
   release             使用中の印を外す
   license             評価版の残り日数を表示する
@@ -295,7 +299,12 @@ cmd_create() {
 }
 
 cmd_destroy() {
-    [[ ${1:-} == "--yes" ]] || die "消すときは destroy --yes と指定してください（ディスク・TPM・NVRAM も消えます）"
+    local yes=0 arg rest=()
+    for arg in "$@"; do
+        if [[ $arg == "--yes" ]]; then yes=1; else rest+=("$arg"); fi
+    done
+    [[ $yes -eq 1 ]] || die "消すときは destroy --yes と指定してください（ディスク・TPM・NVRAM も消えます）"
+    require_not_in_use "destroy --yes" "${rest[@]}"
     start_log destroy
     vm_exists || die "仮想マシン $VM_NAME はありません"
     if [[ $(vm_state) == "running" ]]; then
@@ -364,6 +373,35 @@ cmd_use() {
     fi
     rm -f "$tmp"
     log "使用中にしました: $1"
+}
+
+# ディスクの中身を失う操作の前に、ほかの作業が使用中でないことを確かめる。
+# 使い方: require_not_in_use <サブコマンド> [プロジェクト名] [--force]
+# 誰が呼んだかは分からないので、use と同じプロジェクト名が渡されたときだけ、自分の印とみなす
+require_not_in_use() {
+    local sub=$1 name="" force=0 holder
+    shift
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --force) force=1 ;;
+            -*) die "不明な指定です: $1" ;;
+            *)
+                [[ -z $name ]] || die "使い方: $sub [プロジェクト名] [--force]"
+                name=$1
+                ;;
+        esac
+        shift
+    done
+    [[ -f $LOCK_FILE ]] || return 0
+    holder=$(head -1 "$LOCK_FILE")
+    if [[ -n $name && $name == "$holder" ]]; then
+        return 0
+    fi
+    if [[ $force -eq 1 ]]; then
+        log "使用中の印がありますが、--force なので進めます: $(tr '\n' ' ' < "$LOCK_FILE")"
+        return 0
+    fi
+    die "使用中です: $(tr '\n' ' ' < "$LOCK_FILE")。自分の作業なら $sub $holder、ほかの作業が終わっていることを確かめたなら $sub --force としてください"
 }
 
 cmd_release() {
@@ -590,6 +628,7 @@ cmd_save_clean() {
 }
 
 cmd_reset() {
+    require_not_in_use reset "$@"
     require_shutoff
     virsh vol-info --pool "$POOL" "$VM_NAME-clean.qcow2" >/dev/null 2>&1 \
         || die "初期状態のディスクがありません（save-clean で作る）"
